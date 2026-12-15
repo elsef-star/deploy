@@ -1,0 +1,6 @@
+.venv/
+model_bundle/
+__pycache__/
+*.py[cod]
+*.log
+*.pid

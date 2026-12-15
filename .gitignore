@@ -1,0 +1,11 @@
+﻿CrisisAlign/
+backend/.venv/
+backend/model_bundle/
+backend/__pycache__/
+*.pt
+*.bin
+*.safetensors
+frontend/node_modules/
+frontend/dist/
+frontend/*.log
+.env*

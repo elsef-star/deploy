@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -13,7 +14,11 @@ import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import torch
+
 from crisisalign.config import MANIFEST, verify_bundle, verify_file
+
+torch.set_num_threads(1)
 
 CHECKPOINT_NAME = "crisisalign-v5-seed43.pt"
 CHECKPOINT_SHA256 = "421a117a0ba2c0c49b7e339b0284a7c3f9c37c2f08593873cebab70e3a2322fc"
@@ -218,6 +223,7 @@ def ensure_bundle(bundle: Path | None = None) -> Path:
     bundle = bundle.expanduser().resolve()
     ensure_checkpoint(bundle)
     ensure_metadata(bundle)
+    gc.collect()
     return bundle
 
 

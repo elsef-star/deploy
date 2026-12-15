@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
+import gc
 import io
 import logging
 import os
@@ -13,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import torch
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +24,8 @@ from starlette.datastructures import UploadFile as FormUploadFile
 from crisisalign.config import CLASSES
 from crisisalign.inference import CrisisAlign
 from setup_assets import ensure_bundle
+
+torch.set_num_threads(1)
 
 logger = logging.getLogger("crisisalign.studio")
 
@@ -39,6 +43,38 @@ predictor: CrisisAlign | None = None
 startup_error: str | None = None
 
 
+def _half_precision_supported() -> bool:
+    try:
+        probe = torch.zeros(1, dtype=torch.float16, device=DEVICE)
+        return probe.dtype == torch.float16
+    except (RuntimeError, TypeError):
+        return False
+
+
+def _model_modules(model: CrisisAlign) -> list[torch.nn.Module]:
+    modules: list[torch.nn.Module] = []
+    if isinstance(model, torch.nn.Module):
+        modules.extend(model.modules())
+    for value in vars(model).values():
+        if isinstance(value, torch.nn.Module):
+            modules.extend(value.modules())
+    return list(dict.fromkeys(modules))
+
+
+def _optimize_model_memory(model: CrisisAlign) -> None:
+    half_enabled = os.getenv("CRISISALIGN_HALF", "0").lower() not in {"0", "false", "no"}
+    if half_enabled and _half_precision_supported():
+        modules = _model_modules(model)
+        try:
+            for module in modules:
+                module.half()
+            return
+        except (RuntimeError, TypeError, AttributeError):
+            for module in modules:
+                module.float()
+    gc.collect()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global predictor, startup_error
@@ -48,6 +84,7 @@ async def lifespan(app: FastAPI):
             ensure_bundle(BUNDLE_DIR)
         logger.info("Loading CrisisAlign model on %s", DEVICE)
         predictor = CrisisAlign(BUNDLE_DIR, device=DEVICE)
+        _optimize_model_memory(predictor)
         logger.info("CrisisAlign model loaded")
     except Exception as exc:
         startup_error = f"{type(exc).__name__}: {exc}"

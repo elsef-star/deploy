@@ -10,7 +10,14 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.11.0+cpu torchvision==0.26.0+cpu \
+    && pip install --no-cache-dir \
+        numpy pillow transformers tokenizers safetensors huggingface_hub \
+        fastapi "uvicorn[standard]" python-multipart pydantic \
+    && pip install --no-cache-dir --no-deps \
+        git+https://github.com/Oghuz20/CrisisAlign.git
 
 COPY main.py setup_assets.py ./
 RUN python setup_assets.py

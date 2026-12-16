@@ -23,7 +23,9 @@ from starlette.datastructures import UploadFile as FormUploadFile
 
 from crisisalign.config import CLASSES
 from crisisalign.inference import CrisisAlign
-from setup_assets import ensure_bundle
+from crisisalign.model import LateFusion
+from crisisalign.preprocessing import Preprocessor
+from setup_assets import CHECKPOINT_NAME, ensure_bundle
 
 torch.set_num_threads(1)
 
@@ -43,36 +45,27 @@ predictor: CrisisAlign | None = None
 startup_error: str | None = None
 
 
-def _half_precision_supported() -> bool:
-    try:
-        probe = torch.zeros(1, dtype=torch.float16, device=DEVICE)
-        return probe.dtype == torch.float16
-    except (RuntimeError, TypeError):
-        return False
+def _is_quantized(model: torch.nn.Module) -> bool:
+    return any("quantized" in type(module).__module__ for module in model.modules())
 
 
-def _model_modules(model: CrisisAlign) -> list[torch.nn.Module]:
-    modules: list[torch.nn.Module] = []
-    if isinstance(model, torch.nn.Module):
-        modules.extend(model.modules())
-    for value in vars(model).values():
-        if isinstance(value, torch.nn.Module):
-            modules.extend(value.modules())
-    return list(dict.fromkeys(modules))
-
-
-def _optimize_model_memory(model: CrisisAlign) -> None:
-    half_enabled = os.getenv("CRISISALIGN_HALF", "0").lower() not in {"0", "false", "no"}
-    if half_enabled and _half_precision_supported():
-        modules = _model_modules(model)
-        try:
-            for module in modules:
-                module.half()
-            return
-        except (RuntimeError, TypeError, AttributeError):
-            for module in modules:
-                module.float()
-    gc.collect()
+def _load_quantized_predictor() -> CrisisAlign:
+    loaded = torch.load(BUNDLE_DIR / CHECKPOINT_NAME, map_location="cpu", weights_only=False)
+    model = loaded if isinstance(loaded, torch.nn.Module) else None
+    if model is None:
+        model = LateFusion(BUNDLE_DIR)
+        model.load_state_dict(loaded, strict=True)
+        del loaded
+    if not _is_quantized(model):
+        model = torch.ao.quantization.quantize_dynamic(
+            model.eval(), {torch.nn.Linear}, dtype=torch.qint8
+        )
+    model.eval()
+    predictor = CrisisAlign.__new__(CrisisAlign)
+    predictor.device = torch.device(DEVICE)
+    predictor.preprocess = Preprocessor(BUNDLE_DIR)
+    predictor.model = model
+    return predictor
 
 
 @asynccontextmanager
@@ -82,9 +75,9 @@ async def lifespan(app: FastAPI):
         if AUTO_SETUP:
             logger.info("Checking CrisisAlign bundle at %s", BUNDLE_DIR)
             ensure_bundle(BUNDLE_DIR)
-        logger.info("Loading CrisisAlign model on %s", DEVICE)
-        predictor = CrisisAlign(BUNDLE_DIR, device=DEVICE)
-        _optimize_model_memory(predictor)
+        logger.info("Loading quantized CrisisAlign model on %s", DEVICE)
+        predictor = _load_quantized_predictor()
+        gc.collect()
         logger.info("CrisisAlign model loaded")
     except Exception as exc:
         startup_error = f"{type(exc).__name__}: {exc}"

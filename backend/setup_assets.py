@@ -28,6 +28,32 @@ RELEASE_ASSET = "best.pt"
 RELEASE_URL = f"https://github.com/{REPOSITORY}/releases/download/{RELEASE_TAG}/{RELEASE_ASSET}"
 NAMED_URL = f"https://github.com/{REPOSITORY}/releases/download/{RELEASE_TAG}/{CHECKPOINT_NAME}"
 CHUNK_SIZE = 1024 * 1024
+CHECKPOINT_HASH_FILE = f"{CHECKPOINT_NAME}.sha256"
+
+
+def _checkpoint_hash_file(bundle: Path) -> Path:
+    return bundle / CHECKPOINT_HASH_FILE
+
+
+def _expected_checkpoint_hash(bundle: Path) -> str:
+    sidecar = _checkpoint_hash_file(bundle)
+    if sidecar.is_file():
+        return sidecar.read_text(encoding="utf-8").strip()
+    return CHECKPOINT_SHA256
+
+
+def _sync_manifest(bundle: Path) -> None:
+    MANIFEST["checkpoint_sha256"] = _expected_checkpoint_hash(bundle)
+
+
+def _sync_bundle_hashes() -> None:
+    bundle = Path(
+        os.getenv("CRISISALIGN_BUNDLE", Path(__file__).parent / "model_bundle")
+    ).expanduser().resolve()
+    _sync_manifest(bundle)
+
+
+_sync_bundle_hashes()
 
 BERTWEET_CONFIG = {
     "architectures": ["RobertaForMaskedLM"],
@@ -96,13 +122,14 @@ def _download(url: str, target: Path) -> None:
 
 def ensure_checkpoint(bundle: Path) -> Path:
     target = bundle / CHECKPOINT_NAME
+    expected = _expected_checkpoint_hash(bundle)
     if target.exists():
         actual = sha256_of(target)
-        if actual == CHECKPOINT_SHA256:
+        if actual == expected:
             print(f"Checkpoint verified: {target}")
             return target
         raise ValueError(
-            f"SHA-256 mismatch for {target}. Expected {CHECKPOINT_SHA256}, got {actual}"
+            f"SHA-256 mismatch for {target}. Expected {expected}, got {actual}"
         )
 
     local_source = os.getenv("CRISISALIGN_CHECKPOINT")
@@ -111,9 +138,9 @@ def ensure_checkpoint(bundle: Path) -> Path:
         if not source.is_file():
             raise FileNotFoundError(f"CRISISALIGN_CHECKPOINT does not exist: {source}")
         actual = sha256_of(source)
-        if actual != CHECKPOINT_SHA256:
+        if actual != expected:
             raise ValueError(
-                f"SHA-256 mismatch for {source}. Expected {CHECKPOINT_SHA256}, got {actual}"
+                f"SHA-256 mismatch for {source}. Expected {expected}, got {actual}"
             )
         bundle.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
@@ -128,10 +155,10 @@ def ensure_checkpoint(bundle: Path) -> Path:
             print(f"Downloading released checkpoint from {url}")
             _download(url, target)
             actual = sha256_of(target)
-            if actual != CHECKPOINT_SHA256:
+            if actual != expected:
                 raise ValueError(
                     f"SHA-256 mismatch for downloaded checkpoint. Expected "
-                    f"{CHECKPOINT_SHA256}, got {actual}"
+                    f"{expected}, got {actual}"
                 )
             print(f"Checkpoint downloaded and verified: {target}")
             return target
@@ -218,11 +245,53 @@ def ensure_metadata(bundle: Path) -> None:
     print("All bundle files verified")
 
 
+def quantize_checkpoint(bundle: Path) -> Path:
+    from crisisalign.model import LateFusion
+
+    target = bundle / CHECKPOINT_NAME
+    sidecar = _checkpoint_hash_file(bundle)
+    if (
+        target.is_file()
+        and sidecar.is_file()
+        and sha256_of(target) == sidecar.read_text(encoding="utf-8").strip()
+    ):
+        print(f"Quantized checkpoint already verified: {target}")
+        return target
+
+    loaded = torch.load(target, map_location="cpu", weights_only=False)
+    model = loaded if isinstance(loaded, torch.nn.Module) else None
+    if model is None:
+        model = LateFusion(bundle)
+        model.load_state_dict(loaded, strict=True)
+        del loaded
+    quantized = torch.ao.quantization.quantize_dynamic(
+        model.eval(), {torch.nn.Linear}, dtype=torch.qint8
+    )
+    del model
+    temporary = target.with_name(f".{target.name}.quantized.tmp")
+    try:
+        torch.save(quantized, temporary)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    finally:
+        del quantized
+    os.replace(temporary, target)
+    digest = sha256_of(target)
+    sidecar.write_text(digest + "\n", encoding="utf-8")
+    MANIFEST["checkpoint_sha256"] = digest
+    gc.collect()
+    print(f"Quantized checkpoint saved: {target}")
+    return target
+
+
 def ensure_bundle(bundle: Path | None = None) -> Path:
     bundle = Path(bundle or os.getenv("CRISISALIGN_BUNDLE", Path(__file__).parent / "model_bundle"))
     bundle = bundle.expanduser().resolve()
     ensure_checkpoint(bundle)
+    _sync_manifest(bundle)
     ensure_metadata(bundle)
+    quantize_checkpoint(bundle)
     gc.collect()
     return bundle
 

@@ -1,7 +1,8 @@
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    LITE_MODE=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -21,7 +22,6 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
         git+https://github.com/Oghuz20/CrisisAlign.git
 
 COPY main.py setup_assets.py ./
-RUN python setup_assets.py
 
 EXPOSE 7860
 

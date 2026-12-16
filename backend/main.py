@@ -8,32 +8,48 @@ import csv
 import gc
 import io
 import logging
+import math
 import os
 import traceback
+from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import torch
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as FormUploadFile
 
-from crisisalign.config import CLASSES
-from crisisalign.inference import CrisisAlign
-from crisisalign.model import LateFusion
-from crisisalign.preprocessing import Preprocessor
-from setup_assets import CHECKPOINT_NAME, ensure_bundle
+LITE_MODE = os.getenv("LITE_MODE") == "1"
 
-torch.set_num_threads(1)
+LITE_CLASSES = (
+    "affected_individuals",
+    "infrastructure_and_utility_damage",
+    "not_humanitarian",
+    "other_relevant_information",
+    "rescue_volunteering_or_donation_effort",
+)
+
+if LITE_MODE:
+    CLASSES: tuple[str, ...] = LITE_CLASSES
+else:
+    import torch
+
+    from crisisalign.config import CLASSES
+    from crisisalign.inference import CrisisAlign
+    from crisisalign.model import LateFusion
+    from crisisalign.preprocessing import Preprocessor
+    from setup_assets import CHECKPOINT_NAME, ensure_bundle
+
+    torch.set_num_threads(1)
 
 logger = logging.getLogger("crisisalign.studio")
 
 BASE_DIR = Path(__file__).resolve().parent
 BUNDLE_DIR = Path(os.getenv("CRISISALIGN_BUNDLE", BASE_DIR / "model_bundle")).expanduser().resolve()
-DEVICE = os.getenv("CRISISALIGN_DEVICE", "cpu")
+DEVICE = "lite-heuristic" if LITE_MODE else os.getenv("CRISISALIGN_DEVICE", "cpu")
 AUTO_SETUP = os.getenv("CRISISALIGN_AUTO_SETUP", "1").lower() not in {"0", "false", "no"}
 STRICT_STARTUP = os.getenv("CRISISALIGN_STRICT_STARTUP", "0").lower() not in {"0", "false", "no"}
 MAX_UPLOAD_BYTES = int(os.getenv("CRISISALIGN_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
@@ -41,7 +57,7 @@ MAX_IMAGE_PIXELS = 30_000_000
 CONFLICT_THRESHOLD = float(os.getenv("CRISISALIGN_CONFLICT_THRESHOLD", "0.5"))
 MODERATE_THRESHOLD = 0.25
 
-predictor: CrisisAlign | None = None
+predictor: Any | None = None
 startup_error: str | None = None
 
 
@@ -68,9 +84,195 @@ def _load_quantized_predictor() -> CrisisAlign:
     return predictor
 
 
+_TEXT_CUES = {
+    "affected_individuals": (
+        "victim", "survivor", "injured", "trapped", "stranded", "missing", "died",
+        "dead", "hurt", "wounded", "affected", "family", "families", "children",
+        "people", "homeless", "evacuat", "rescued", "patient", "shelter",
+    ),
+    "infrastructure_and_utility_damage": (
+        "flood", "collaps", "damage", "destroy", "bridge", "road", "building",
+        "roof", "power", "electric", "water", "sewer", "outage", "inundat",
+        "submerged", "rubble", "debris", "earthquake", "landslide", "storm",
+        "hurricane", "wildfire", "crack", "utility",
+    ),
+    "not_humanitarian": (
+        "lol", "haha", "meme", "joke", "funny", "sale", "discount", "shop",
+        "movie", "song", "album", "game", "team", "match", "election",
+        "celebrity", "birthday", "weekend", "sunset", "selfie", "advert",
+        "sponsor", "nice weather",
+    ),
+    "other_relevant_information": (
+        "update", "report", "news", "warning", "forecast", "alert", "map",
+        "information", "confirmed", "according", "says", "live", "video",
+        "photo", "rainfall", "magnitude", "official", "bulletin", "advisory",
+    ),
+    "rescue_volunteering_or_donation_effort": (
+        "volunteer", "donation", "donate", "fundrais", "relief", "rescue",
+        "search and rescue", "help", "supplies", "blanket", "clothes", "food",
+        "medicine", "medical", "charity", "ngo", "donation box", "support",
+        "fund", "blood", "organizing",
+    ),
+}
+_URGENCY_CUES = (
+    "urgent", "emergency", "immediately", "right now", "asap", "critical",
+    "please help", "need help", "trapped", "dying", "!!", "now",
+)
+_CLICKBAIT_CUES = (
+    "shocking", "unbelievable", "you won't believe", "wait until", "swipe",
+    "click", "viral", "hoax", "fake", "rumor", "allegedly", "unconfirmed",
+    "omg", "wow", "?!",
+)
+_NEGATIVE_CUES = ("sad", "terrible", "devastat", "fear", "loss", "crisis", "danger", "horrible")
+_POSITIVE_CUES = ("hope", "happy", "safe", "thanks", "grateful", "good", "wonderful", "relieved")
+
+
+def _softmax(scores: list[float]) -> list[float]:
+    peak = max(scores)
+    scaled = [math.exp((value - peak) * 1.4) for value in scores]
+    total = sum(scaled)
+    return [value / total for value in scaled]
+
+
+def _top_label(scores: list[float]) -> str:
+    return CLASSES[max(range(len(scores)), key=scores.__getitem__)]
+
+
+def _text_scores(text: str) -> list[float]:
+    lowered = f" {text.lower()} "
+    scores = [
+        float(sum(cue in lowered for cue in _TEXT_CUES.get(name, ())))
+        for name in CLASSES
+    ]
+    index = {name: position for position, name in enumerate(CLASSES)}
+    if any(cue in lowered for cue in _URGENCY_CUES):
+        scores[index["affected_individuals"]] += 0.8
+        scores[index["rescue_volunteering_or_donation_effort"]] += 0.9
+    if any(cue in lowered for cue in _CLICKBAIT_CUES):
+        scores[index["not_humanitarian"]] += 1.7
+        scores[index["other_relevant_information"]] += 0.4
+    negative = sum(lowered.count(cue) for cue in _NEGATIVE_CUES)
+    positive = sum(lowered.count(cue) for cue in _POSITIVE_CUES)
+    if negative > positive:
+        scores[index["affected_individuals"]] += 0.5
+        scores[index["infrastructure_and_utility_damage"]] += 0.4
+    elif positive > negative:
+        scores[index["rescue_volunteering_or_donation_effort"]] += 0.4
+        scores[index["not_humanitarian"]] += 0.3
+    if not any(scores):
+        scores[index["other_relevant_information"]] = 0.6
+    return scores
+
+
+def _image_features(image: bytes) -> dict[str, float]:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image)) as opened:
+        opened = opened.convert("RGB")
+        opened.thumbnail((64, 64))
+        pixels = list(opened.getdata())
+    count = len(pixels)
+    luminance = [(0.299 * r + 0.587 * g + 0.114 * b) / 255 for r, g, b in pixels]
+    brightness = sum(luminance) / count
+    contrast = math.sqrt(sum((value - brightness) ** 2 for value in luminance) / count)
+    saturation = sum(max(pixel) - min(pixel) for pixel in pixels) / (255 * count)
+    warm = sum(1 for r, g, b in pixels if r > b + 18 and r >= g) / count
+    green = sum(1 for r, g, b in pixels if g > r + 12 and g > b + 6) / count
+    blue = sum(1 for r, g, b in pixels if b > r + 18 and b > g + 4) / count
+    gray = sum(1 for pixel in pixels if max(pixel) - min(pixel) < 20) / count
+    light = sum(1 for value in luminance if value > 0.75) / count
+    orange = sum(1 for r, g, b in pixels if r > 170 and 110 < g < 210 and b < 120) / count
+    histogram = Counter((r >> 5, g >> 5, b >> 5) for r, g, b in pixels)
+    dominant = histogram.most_common(1)[0][1] / count
+    return {
+        "brightness": brightness,
+        "contrast": contrast,
+        "saturation": saturation,
+        "warm": warm,
+        "green": green,
+        "blue": blue,
+        "gray": gray,
+        "light": light,
+        "orange": orange,
+        "dominant": dominant,
+    }
+
+
+def _image_scores(image: bytes) -> list[float]:
+    features = _image_features(image)
+    scores = {name: 0.12 for name in CLASSES}
+    scores["infrastructure_and_utility_damage"] += (
+        2.4 * features["warm"]
+        + 1.3 * features["gray"]
+        + 0.8 * features["contrast"]
+        + 1.3 * features["blue"] * (1 - features["green"])
+    )
+    scores["affected_individuals"] += (
+        1.8 * features["warm"] * features["saturation"]
+        + 0.9 * features["contrast"]
+        + 0.6 * (1 - features["brightness"])
+    )
+    scores["not_humanitarian"] += (
+        5.0 * features["green"]
+        + 0.9 * features["light"]
+        + 0.8 * features["dominant"] * (features["green"] + features["blue"])
+    )
+    scores["other_relevant_information"] += (
+        1.1 * features["blue"]
+        + 0.5 * features["light"]
+        + 0.3 * features["dominant"]
+    )
+    scores["rescue_volunteering_or_donation_effort"] += (
+        0.7 * features["orange"] + 0.3 * features["warm"]
+    )
+    return [scores[name] for name in CLASSES]
+
+
+class LitePredictor:
+    def predict(self, text: Any, image: bytes | None) -> dict[str, Any]:
+        if text is not None and not isinstance(text, str):
+            raise ValueError("text must be a string")
+        has_text = text is not None and bool(text.strip())
+        has_image = image is not None
+        if not (has_text or has_image):
+            raise ValueError("Provide an image, a caption, or both")
+        text_scores = _text_scores(text) if has_text else [0.15] * len(CLASSES)
+        image_scores = _image_scores(image) if has_image else [0.15 + 0.5 * value for value in text_scores]
+        if not has_text:
+            text_scores = [0.15 + 0.5 * value for value in image_scores]
+        text_probs = _softmax(text_scores)
+        image_probs = _softmax(image_scores)
+        dot = sum(left * right for left, right in zip(text_probs, image_probs))
+        agreement_probability = min(0.99, max(0.01, 0.25 + 0.9 * dot))
+        learned = 1.0 - agreement_probability
+        label_derived = 1.0 - dot if has_text and has_image else None
+        score = label_derived if label_derived is not None else learned
+        return {
+            "text_label": _top_label(text_scores),
+            "image_label": _top_label(image_scores),
+            "text_probabilities": dict(zip(CLASSES, text_probs)),
+            "image_probabilities": dict(zip(CLASSES, image_probs)),
+            "agreement_probability": agreement_probability,
+            "learned_disagreement_score": learned,
+            "label_derived_disagreement_score": label_derived,
+            "disagreement_score": score,
+            "score_method": "label_derived" if label_derived is not None else "learned",
+            "text_available": has_text,
+            "image_available": has_image,
+            "text_prediction_basis": "text_available" if has_text else "image_assisted_estimate",
+            "image_prediction_basis": "image_available" if has_image else "text_assisted_estimate",
+        }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global predictor, startup_error
+    if LITE_MODE:
+        predictor = LitePredictor()
+        logger.info("LITE_MODE heuristic analyzer ready")
+        yield
+        predictor = None
+        return
     try:
         if AUTO_SETUP:
             logger.info("Checking CrisisAlign bundle at %s", BUNDLE_DIR)
